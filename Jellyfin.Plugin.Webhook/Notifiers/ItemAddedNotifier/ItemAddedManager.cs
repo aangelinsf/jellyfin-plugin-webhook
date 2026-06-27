@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Concurrent;
+using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.Webhook.Destinations;
 using Jellyfin.Plugin.Webhook.Helpers;
@@ -20,6 +21,7 @@ public class ItemAddedManager : IItemAddedManager
     private readonly ILibraryManager _libraryManager;
     private readonly IServerApplicationHost _applicationHost;
     private readonly ConcurrentDictionary<Guid, QueuedItemContainer> _itemProcessQueue;
+    private int _isProcessing;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ItemAddedManager"/> class.
@@ -42,10 +44,24 @@ public class ItemAddedManager : IItemAddedManager
     public async Task ProcessItemsAsync()
     {
         _logger.LogDebug("ProcessItemsAsync");
-        // Attempt to process all items in queue.
-        var currentItems = _itemProcessQueue.ToArray();
-        if (currentItems.Length != 0)
+
+        // Guard against the periodic timer and the scheduled task draining the queue
+        // simultaneously, which could double-send a notification for the same item.
+        // If a drain is already in progress, skip this overlapping invocation.
+        if (Interlocked.CompareExchange(ref _isProcessing, 1, 0) == 1)
         {
+            return;
+        }
+
+        try
+        {
+            // Attempt to process all items in queue.
+            var currentItems = _itemProcessQueue.ToArray();
+            if (currentItems.Length == 0)
+            {
+                return;
+            }
+
             var scope = _applicationHost.ServiceProvider!.CreateAsyncScope();
             await using (scope.ConfigureAwait(false))
             {
@@ -55,15 +71,18 @@ public class ItemAddedManager : IItemAddedManager
                     var item = _libraryManager.GetItemById(key);
                     if (item is null)
                     {
-                        // Remove item from queue.
+                        // Item no longer exists; drop it and keep processing the rest of the queue.
                         _itemProcessQueue.TryRemove(key, out _);
-                        return;
+                        continue;
                     }
 
                     _logger.LogDebug("Item {ItemName}", item.Name);
 
-                    // Metadata not refreshed yet and under retry limit.
-                    if (item.ProviderIds.Keys.Count == 0 && container.RetryCount < MaxRetries)
+                    // Matched content (movies/shows/music) may not have its metadata yet, so give it a
+                    // few retries to let provider ids populate. Home videos / personal media never get
+                    // provider ids, so don't make them wait the full retry cycle — send on first pass.
+                    var awaitsMetadata = item.GetType() != typeof(Video);
+                    if (awaitsMetadata && item.ProviderIds.Keys.Count == 0 && container.RetryCount < MaxRetries)
                     {
                         _logger.LogDebug("Requeue {ItemName}, no provider ids", item.Name);
                         container.RetryCount++;
@@ -86,6 +105,10 @@ public class ItemAddedManager : IItemAddedManager
                     _itemProcessQueue.TryRemove(key, out _);
                 }
             }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _isProcessing, 0);
         }
     }
 
